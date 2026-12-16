@@ -35,6 +35,7 @@ from api_client import (
     TourGuideError,
     generate_tour_guide,
     resolve_api_key,
+    resolve_fallback_model,
     resolve_model_name,
 )
 from chat_manager import (
@@ -1288,7 +1289,7 @@ def render_sidebar(
                 <b>Input:</b> {totals.prompt_tokens:,} tokens &nbsp;·&nbsp;
                 <b>Output:</b> {totals.completion_tokens:,} tokens<br>
                 Across {chat_label} this session. Estimated at ₹{pricing.usd_to_inr:g}/$1
-                (Gemini 3.5 Flash-Lite rates).{estimated_note}
+                (model-specific Gemini Flash-Lite rates).{estimated_note}
             </div>
             """,
             unsafe_allow_html=True,
@@ -1311,7 +1312,12 @@ def render_sidebar(
             st.code(preview_prompt, language="text", wrap_lines=True)
 
         key_badge = "🟢 Gemini key detected" if key_present else "🔴 API key not set"
-        st.caption(f"🤖 Model: `{resolve_model_name()}`  \n{key_badge}")
+        primary_model = resolve_model_name()
+        fallback_model = resolve_fallback_model(primary_model)
+        fallback_note = (
+            f" (fallback: `{fallback_model}` when busy)" if fallback_model else ""
+        )
+        st.caption(f"🤖 Model: `{primary_model}`{fallback_note}  \n{key_badge}")
 
     return (
         budget,

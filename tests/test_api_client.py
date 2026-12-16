@@ -36,6 +36,7 @@ from api_client import (
     parse_guide_response,
     parse_guide_response_full,
     resolve_api_key,
+    resolve_fallback_model,
     resolve_model_name,
 )
 
@@ -353,6 +354,36 @@ class UsageAndPricingTest(unittest.TestCase):
         self.assertEqual(estimate_tokens("abcd"), 1)
         self.assertGreater(estimate_tokens("மதுரை மீனாட்சி கோவில்"), estimate_tokens("Madurai"))
 
+    def test_model_specific_pricing_and_env_overrides(self) -> None:
+        with patch("api_client.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            primary = Pricing.for_model("gemini-3.5-flash-lite")
+            fallback = Pricing.for_model("gemini-3.1-flash-lite")
+            preview = Pricing.for_model("gemini-3.1-flash-lite-preview")
+            unknown = Pricing.for_model("gemini-9-unknown")
+
+        self.assertEqual(primary.input_usd_per_million, 0.30)
+        self.assertEqual(primary.output_usd_per_million, 2.50)
+        self.assertEqual(fallback.input_usd_per_million, 0.25)
+        self.assertEqual(fallback.output_usd_per_million, 1.50)
+        self.assertEqual(preview.input_usd_per_million, 0.25)
+        self.assertEqual(preview.output_usd_per_million, 1.50)
+        self.assertEqual(unknown.input_usd_per_million, 0.30)
+        self.assertEqual(unknown.output_usd_per_million, 2.50)
+
+        with patch("api_client.load_dotenv"), patch.dict(
+            os.environ,
+            {
+                "GEMINI_INPUT_PRICE_PER_1M_USD": "1.00",
+                "GEMINI_OUTPUT_PRICE_PER_1M_USD": "4.00",
+                "USD_TO_INR": "85",
+            },
+            clear=True,
+        ):
+            overridden = Pricing.for_model("gemini-3.1-flash-lite")
+        self.assertEqual(overridden.input_usd_per_million, 1.0)
+        self.assertEqual(overridden.output_usd_per_million, 4.0)
+        self.assertEqual(overridden.usd_to_inr, 85.0)
+
 
 class SecretAndModelResolutionTest(unittest.TestCase):
     def test_secrets_take_priority_over_environment(self) -> None:
@@ -387,6 +418,35 @@ class SecretAndModelResolutionTest(unittest.TestCase):
             os.environ, {"GEMINI_MODEL": "gemini-3-flash"}
         ):
             self.assertEqual(resolve_model_name(), "gemini-3-flash")
+
+    def test_fallback_model_resolution(self) -> None:
+        with patch("api_client.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                resolve_fallback_model("gemini-3.5-flash-lite"),
+                "gemini-3.1-flash-lite",
+            )
+            # No duplicate fallback when the primary is already the fallback.
+            self.assertIsNone(
+                resolve_fallback_model("gemini-3.1-flash-lite")
+            )
+            # An explicit override wins; empty string or "none" disables it.
+            self.assertEqual(
+                resolve_fallback_model("gemini-3.5-flash-lite", "gemini-3.5-flash"),
+                "gemini-3.5-flash",
+            )
+            self.assertIsNone(resolve_fallback_model("gemini-3.5-flash-lite", ""))
+            self.assertIsNone(resolve_fallback_model("gemini-3.5-flash-lite", "none"))
+
+        with patch("api_client.load_dotenv"), patch.dict(
+            os.environ, {"GEMINI_FALLBACK_MODEL": "gemini-3.5-flash"}
+        ):
+            self.assertEqual(
+                resolve_fallback_model("gemini-3.5-flash-lite"), "gemini-3.5-flash"
+            )
+        with patch("api_client.load_dotenv"), patch.dict(
+            os.environ, {"GEMINI_FALLBACK_MODEL": "none"}
+        ):
+            self.assertIsNone(resolve_fallback_model("gemini-3.5-flash-lite"))
 
 
 class GenerateTourGuideSuccessTest(unittest.TestCase):
@@ -593,6 +653,7 @@ class GenerateTourGuideErrorTest(unittest.TestCase):
                 system_prompt="Base persona",
                 client=client,
                 max_retries=2,
+                fallback_model="",
                 sleep_fn=lambda _: None,
             )
         self.assertEqual(str(ctx.exception), SERVICE_MESSAGE)
@@ -673,6 +734,99 @@ class GenerateTourGuideErrorTest(unittest.TestCase):
                 system_prompt="Base persona",
                 client=FakeClient(make_response(text=None)),
             )
+
+
+class GenerateTourGuideFallbackTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.kwargs = {
+            "messages": [{"role": "user", "parts": [{"text": "Hello"}]}],
+            "system_prompt": "Base persona",
+            "model": "gemini-3.5-flash-lite",
+        }
+        self.unavailable = FakeAPIError("high demand", code=503, status="UNAVAILABLE")
+
+    def test_overloaded_primary_falls_back_to_secondary_model(self) -> None:
+        client = FakeClient(self.unavailable, make_response())
+        delays: list[float] = []
+        with patch("api_client.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            result = generate_tour_guide(
+                client=client,
+                max_retries=0,
+                sleep_fn=delays.append,
+                **self.kwargs,
+            )
+
+        self.assertEqual(result.model, "gemini-3.1-flash-lite")
+        self.assertEqual(
+            [call["model"] for call in client.models.calls],
+            ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        )
+        self.assertEqual(delays, [])
+        # 800 input @ $0.25 + 200 output @ $1.50, converted at ₹88.
+        self.assertAlmostEqual(result.usage.input_cost_usd, 0.0002)
+        self.assertAlmostEqual(result.usage.output_cost_usd, 0.0003)
+        self.assertAlmostEqual(result.usage.cost_inr, 0.044)
+
+    def test_primary_retries_before_falling_back(self) -> None:
+        client = FakeClient(self.unavailable, self.unavailable, make_response())
+        delays: list[float] = []
+        with patch("api_client.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            result = generate_tour_guide(
+                client=client,
+                max_retries=1,
+                sleep_fn=delays.append,
+                **self.kwargs,
+            )
+
+        self.assertEqual(result.model, "gemini-3.1-flash-lite")
+        self.assertEqual(
+            [call["model"] for call in client.models.calls],
+            [
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+            ],
+        )
+        self.assertEqual(delays, [1.0])
+
+    def test_fallback_exhaustion_is_friendly(self) -> None:
+        client = FakeClient(
+            self.unavailable, self.unavailable, self.unavailable, self.unavailable
+        )
+        delays: list[float] = []
+        with patch("api_client.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ServiceUnavailableError) as ctx:
+                generate_tour_guide(
+                    client=client,
+                    max_retries=1,
+                    sleep_fn=delays.append,
+                    **self.kwargs,
+                )
+
+        self.assertEqual(str(ctx.exception), SERVICE_MESSAGE)
+        self.assertEqual(
+            [call["model"] for call in client.models.calls],
+            [
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3.1-flash-lite",
+            ],
+        )
+        self.assertEqual(delays, [1.0, 1.0])
+
+    def test_non_503_errors_do_not_trigger_fallback(self) -> None:
+        invalid = FakeAPIError("bad request", code=400, status="INVALID_ARGUMENT")
+        client = FakeClient(invalid)
+        with patch("api_client.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(InvalidRequestError):
+                generate_tour_guide(
+                    client=client,
+                    max_retries=0,
+                    **self.kwargs,
+                )
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertEqual(client.models.calls[0]["model"], "gemini-3.5-flash-lite")
 
 
 if __name__ == "__main__":

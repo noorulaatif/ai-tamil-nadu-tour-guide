@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_TEMPERATURE = 0.5
 DEFAULT_MAX_TOKENS = 700
 DEFAULT_TIMEOUT_SECONDS = 45
@@ -51,10 +52,20 @@ MAX_TEMPERATURE = 1.0
 MIN_MAX_TOKENS = 1
 MAX_MAX_TOKENS = 8192
 
-# Gemini 3.5 Flash-Lite standard (paid tier) list prices, used only for estimates.
+# Gemini Flash-Lite standard (paid tier) list prices, used only for estimates.
 DEFAULT_INPUT_PRICE_PER_1M_USD = 0.30
 DEFAULT_OUTPUT_PRICE_PER_1M_USD = 2.50
 DEFAULT_USD_TO_INR = 88.0
+
+# Per-model paid-tier list prices (USD per 1M tokens) so fallback replies are
+# costed with the model that actually answered.
+MODEL_PRICING_USD_PER_MILLION: dict[str, tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (
+        DEFAULT_INPUT_PRICE_PER_1M_USD,
+        DEFAULT_OUTPUT_PRICE_PER_1M_USD,
+    ),
+    "gemini-3.1-flash-lite": (0.25, 1.50),
+}
 
 # ---------------------------------------------------------------------------
 # User-facing error messages
@@ -276,6 +287,24 @@ def _env_float(name: str, default: float, *, allow_zero: bool = True) -> float:
     return value
 
 
+def _default_rates_for_model(model: str | None) -> tuple[float, float]:
+    """Return ``(input, output)`` USD-per-1M rates for a Gemini model name."""
+    if not model:
+        return DEFAULT_INPUT_PRICE_PER_1M_USD, DEFAULT_OUTPUT_PRICE_PER_1M_USD
+    name = str(model).strip().lower()
+    if name.startswith("models/"):
+        name = name[len("models/") :]
+    if name in MODEL_PRICING_USD_PER_MILLION:
+        return MODEL_PRICING_USD_PER_MILLION[name]
+    # Handle dated/preview suffixes such as "gemini-3.1-flash-lite-preview".
+    for known_model in sorted(
+        MODEL_PRICING_USD_PER_MILLION, key=len, reverse=True
+    ):
+        if name.startswith(known_model):
+            return MODEL_PRICING_USD_PER_MILLION[known_model]
+    return DEFAULT_INPUT_PRICE_PER_1M_USD, DEFAULT_OUTPUT_PRICE_PER_1M_USD
+
+
 @dataclass(frozen=True)
 class Pricing:
     """Token prices used for cost estimates (USD per 1M tokens, INR per USD)."""
@@ -285,17 +314,29 @@ class Pricing:
     usd_to_inr: float = DEFAULT_USD_TO_INR
 
     @classmethod
-    def from_env(cls) -> "Pricing":
+    def for_model(cls, model: str | None = None) -> "Pricing":
+        """Return list-price defaults for ``model`` with environment overrides.
+
+        Unknown models use the default Gemini 3.5 Flash-Lite rates. Setting
+        ``GEMINI_INPUT_PRICE_PER_1M_USD`` / ``GEMINI_OUTPUT_PRICE_PER_1M_USD``
+        overrides the per-model defaults for every model.
+        """
         load_dotenv()
+        default_input, default_output = _default_rates_for_model(model)
         return cls(
             input_usd_per_million=_env_float(
-                "GEMINI_INPUT_PRICE_PER_1M_USD", DEFAULT_INPUT_PRICE_PER_1M_USD
+                "GEMINI_INPUT_PRICE_PER_1M_USD", default_input
             ),
             output_usd_per_million=_env_float(
-                "GEMINI_OUTPUT_PRICE_PER_1M_USD", DEFAULT_OUTPUT_PRICE_PER_1M_USD
+                "GEMINI_OUTPUT_PRICE_PER_1M_USD", default_output
             ),
             usd_to_inr=_env_float("USD_TO_INR", DEFAULT_USD_TO_INR, allow_zero=False),
         )
+
+    @classmethod
+    def from_env(cls) -> "Pricing":
+        """Backward-compatible alias for the default model's pricing."""
+        return cls.for_model()
 
 
 @dataclass
@@ -456,6 +497,30 @@ def resolve_model_name(model: str | None = None) -> str:
     return chosen or DEFAULT_MODEL
 
 
+def resolve_fallback_model(
+    primary_model: str | None = None,
+    fallback_model: str | None = None,
+) -> str | None:
+    """Return the model to try when the primary model is overloaded.
+
+    Defaults to ``gemini-3.1-flash-lite``. Configure with
+    ``GEMINI_FALLBACK_MODEL``; set it to an empty value or ``none`` to disable
+    fallback. Returns ``None`` when no distinct fallback is configured.
+    """
+    load_dotenv()
+    primary = (primary_model or resolve_model_name()).strip()
+    if fallback_model is None:
+        env_value = os.getenv("GEMINI_FALLBACK_MODEL")
+        chosen = DEFAULT_FALLBACK_MODEL if env_value is None else env_value.strip()
+    else:
+        chosen = str(fallback_model).strip()
+    if not chosen or chosen.lower() in ("none", "off", "disabled"):
+        return None
+    if chosen == primary:
+        return None
+    return chosen
+
+
 # ---------------------------------------------------------------------------
 # Response parsing and usage extraction
 # ---------------------------------------------------------------------------
@@ -605,6 +670,7 @@ def _extract_usage(
     contents: Sequence[Mapping[str, Any]],
     system_prompt: str,
     response_text: str,
+    pricing: Pricing | None = None,
 ) -> TokenUsage:
     """Read Gemini's usage metadata, falling back to local estimates if absent."""
     metadata = getattr(response, "usage_metadata", None)
@@ -631,7 +697,10 @@ def _extract_usage(
     # Thinking tokens are billed as output tokens when a model uses them.
     completion_tokens = candidates_tokens + thoughts_tokens
     return TokenUsage.from_token_counts(
-        prompt_tokens, completion_tokens, estimated=estimated
+        prompt_tokens,
+        completion_tokens,
+        estimated=estimated,
+        pricing=pricing,
     )
 
 
@@ -684,6 +753,7 @@ def _process_response(
         contents=contents,
         system_prompt=system_prompt,
         response_text=str(raw_text or ""),
+        pricing=Pricing.for_model(model),
     )
     return GuideResult(
         reply=reply,
@@ -902,6 +972,7 @@ def generate_tour_guide(
     max_food_spots: int | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    fallback_model: str | None = None,
     client: Any | None = None,
     max_retries: int = DEFAULT_MAX_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -919,6 +990,9 @@ def generate_tour_guide(
         max_food_spots: Optional cap on the number of ``food_spots`` returned.
         api_key: Optional explicit key (mainly for tests).
         model: Optional explicit model name.
+        fallback_model: Optional fallback model tried when the primary model
+            returns HTTP 503/overloaded. Defaults to ``gemini-3.1-flash-lite``;
+            pass an empty string to disable fallback.
         client: Optional pre-built SDK client (dependency injection for tests).
         max_retries: Retries for transient failures (rate limit/5xx/network).
         sleep_fn: Injectable sleep function for tests.
@@ -957,12 +1031,10 @@ def generate_tour_guide(
         )
 
     active_model = resolve_model_name(model)
-    config = _build_config(
-        system_prompt=system_prompt,
-        temperature=temp,
-        max_tokens=token_limit,
-        model=active_model,
-    )
+    fallback_name = resolve_fallback_model(active_model, fallback_model)
+    model_chain = [active_model]
+    if fallback_name:
+        model_chain.append(fallback_name)
 
     if client is None:
         key = (api_key if api_key is not None else resolve_api_key()) or ""
@@ -981,37 +1053,53 @@ def generate_tour_guide(
         sdk_client = client
 
     attempts = max(0, int(max_retries)) + 1
-    for attempt in range(attempts):
-        try:
-            response = sdk_client.models.generate_content(
-                model=active_model,
-                contents=contents,
-                config=config,
-            )
-            return _process_response(
-                response,
-                model=active_model,
-                max_plan_days=max_plan_days,
-                max_food_spots=max_food_spots,
-                contents=contents,
-                system_prompt=system_prompt,
-            )
-        except TourGuideError:
-            # Includes structured-output, safety, and max-token errors: these
-            # are not fixed by blindly retrying the same request.
-            raise
-        except Exception as exc:
-            mapped = _map_exception(exc)
-            logger.warning(
-                "Gemini request failed (attempt %s/%s): %s",
-                attempt + 1,
-                attempts,
-                mapped.debug_detail or exc,
-            )
-            if isinstance(mapped, TransientTourGuideError) and attempt < attempts - 1:
-                sleep_fn(1.0 * (2**attempt))
-                continue
-            raise mapped from exc
+    for model_index, candidate_model in enumerate(model_chain):
+        is_last_model = model_index == len(model_chain) - 1
+        config = _build_config(
+            system_prompt=system_prompt,
+            temperature=temp,
+            max_tokens=token_limit,
+            model=candidate_model,
+        )
+        for attempt in range(attempts):
+            try:
+                response = sdk_client.models.generate_content(
+                    model=candidate_model,
+                    contents=contents,
+                    config=config,
+                )
+                return _process_response(
+                    response,
+                    model=candidate_model,
+                    max_plan_days=max_plan_days,
+                    max_food_spots=max_food_spots,
+                    contents=contents,
+                    system_prompt=system_prompt,
+                )
+            except TourGuideError:
+                # Includes structured-output, safety, and max-token errors:
+                # these are not fixed by blindly retrying the same request.
+                raise
+            except Exception as exc:
+                mapped = _map_exception(exc)
+                logger.warning(
+                    "Gemini request failed (model %s, attempt %s/%s): %s",
+                    candidate_model,
+                    attempt + 1,
+                    attempts,
+                    mapped.debug_detail or exc,
+                )
+                if isinstance(mapped, TransientTourGuideError) and attempt < attempts - 1:
+                    sleep_fn(1.0 * (2**attempt))
+                    continue
+                if not is_last_model and isinstance(mapped, ServiceUnavailableError):
+                    logger.info(
+                        "Gemini model %s unavailable; falling back to %s",
+                        candidate_model,
+                        model_chain[model_index + 1],
+                    )
+                    break
+                raise mapped from exc
 
     # Unreachable, kept for type checkers.
     raise TourGuideError(GENERIC_ERROR_MESSAGE)
