@@ -1,4 +1,5 @@
 # 🛕 AI Tamil Nadu Tour Guide Chat App
+**live demo**: https://ai-tamil-nadu-tour-guide-pza6yuhodvxjjior588e8n.streamlit.app/
 
 A friendly, mobile-first Streamlit chat app powered by **Google Gemini**. It answers Tamil Nadu travel questions in **Tamil, English, or Tanglish**, returns validated **JSON tour plans**, remembers multiple conversations, and tracks token usage and estimated cost in **Indian Rupees (₹)**.
 
