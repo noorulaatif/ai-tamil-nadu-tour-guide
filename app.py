@@ -6,7 +6,9 @@ Run locally with:
 Features
 - Chat UI with user/assistant bubbles and structured JSON tour-plan cards
 - Sidebar Chat History (multiple chats), New Chat, Clear Chat, Delete Chat
-- Custom instructions: Budget, Language, Trip Days
+- Custom instructions: Budget, Language, Trip Days, Show Food Spots also?
+- Food Spot Finder: top food spots with famous food, approximate rating and
+  one-tap "Check Google Reviews" links to Google Maps
 - Model controls: Temperature (0.0-1.0) and Max Tokens (100-1000)
 - Cost Tracker: total tokens and estimated cost in INR (₹), plus per-message usage
 - Friendly error handling: API failures never crash the app
@@ -17,7 +19,10 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
+import re
 from typing import Any
+from urllib.parse import quote_plus
 
 import streamlit as st
 
@@ -719,6 +724,167 @@ header[data-testid="stHeader"] {
     font-size: 0.82rem;
 }
 
+/* ---------------- Top food spots ---------------- */
+.food-shell {
+    margin-top: 0.75rem;
+    padding: 0.9rem 0.9rem 0.85rem 0.9rem;
+    border-radius: 18px;
+    background:
+        radial-gradient(320px 160px at 0% 0%, rgba(30, 107, 82, 0.12), transparent 72%),
+        #FFFBF5;
+    border: 1px solid #DCEADF;
+}
+
+.food-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    margin-bottom: 0.65rem;
+    flex-wrap: wrap;
+}
+
+.food-kicker {
+    font-size: 0.66rem;
+    font-weight: 800;
+    letter-spacing: 0.13em;
+    text-transform: uppercase;
+    color: var(--tn-green);
+}
+
+.food-title {
+    font-size: 1.02rem;
+    font-weight: 800;
+    color: var(--tn-maroon);
+    margin-top: 2px;
+    line-height: 1.3;
+}
+
+.food-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.3rem 0.65rem;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #1E6B52, #2E8B6D);
+    color: #FFFFFF;
+    font-size: 0.76rem;
+    font-weight: 800;
+    white-space: nowrap;
+}
+
+.food-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 0.65rem;
+}
+
+.food-card {
+    display: flex;
+    flex-direction: column;
+    background: #FFFFFF;
+    border: 1px solid #E6D8C4;
+    border-radius: 15px;
+    padding: 0.8rem 0.8rem 0.78rem 0.8rem;
+    box-shadow: 0 4px 12px rgba(122, 46, 29, 0.05);
+}
+
+.food-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.55rem;
+    margin-bottom: 0.55rem;
+}
+
+.food-shop {
+    font-size: 1rem;
+    font-weight: 800;
+    color: var(--tn-maroon);
+    line-height: 1.32;
+    overflow-wrap: anywhere;
+}
+
+.food-place {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    margin-top: 0.22rem;
+    color: var(--tn-muted);
+    font-size: 0.76rem;
+    font-weight: 600;
+}
+
+.food-rating {
+    flex: 0 0 auto;
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.1rem;
+    padding: 0.3rem 0.5rem;
+    border-radius: 11px;
+    background: #FFF6E5;
+    border: 1px solid #F0D7AE;
+    color: var(--tn-maroon);
+    font-size: 0.86rem;
+    font-weight: 800;
+    white-space: nowrap;
+}
+
+.food-rating small {
+    font-size: 0.58rem;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #9A775C;
+}
+
+.food-fact {
+    display: flex;
+    gap: 0.45rem;
+    align-items: flex-start;
+    margin-bottom: 0.55rem;
+}
+
+.food-review-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    min-height: 46px;
+    margin-top: auto;
+    padding: 0.6rem 0.8rem;
+    border-radius: 13px;
+    background: linear-gradient(135deg, #1E6B52, #2E8B6D);
+    color: #FFFFFF !important;
+    font-size: 0.88rem;
+    font-weight: 800;
+    text-align: center;
+    text-decoration: none !important;
+    box-shadow: 0 6px 14px rgba(30, 107, 82, 0.22);
+    transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.food-review-btn:hover {
+    color: #FFFFFF !important;
+    text-decoration: none !important;
+    filter: brightness(1.06);
+    box-shadow: 0 8px 18px rgba(30, 107, 82, 0.28);
+    transform: translateY(-1px);
+}
+
+.food-review-btn:focus-visible {
+    outline: 3px solid rgba(30, 107, 82, 0.35);
+    outline-offset: 2px;
+}
+
+.food-note {
+    margin-top: 0.6rem;
+    color: var(--tn-muted);
+    font-size: 0.72rem;
+    line-height: 1.45;
+}
+
 /* ---------------- Expanders, alerts, buttons ---------------- */
 [data-testid="stExpander"] details {
     border-radius: 14px;
@@ -862,6 +1028,10 @@ header[data-testid="stHeader"] {
         grid-template-columns: 1fr;
     }
 
+    .food-grid {
+        grid-template-columns: 1fr;
+    }
+
     /* Stack columns inside the main area for thumb-friendly layout. */
     .stMain div[data-testid="stHorizontalBlock"] {
         flex-wrap: wrap;
@@ -910,6 +1080,33 @@ def format_usage_meta(usage: TokenUsage) -> str:
     )
 
 
+def build_google_reviews_url(shop_name: str, place_name: str) -> str:
+    """Build a Google Maps search URL for ``<shop name + place name>`` reviews."""
+    clean_shop = " ".join(str(shop_name or "").split())
+    clean_place = " ".join(str(place_name or "").split())
+    query = " ".join(part for part in (clean_shop, clean_place) if part).strip()
+    return f"https://www.google.com/maps/search/?api=1&query={quote_plus(query)}"
+
+
+def format_approx_rating(value: Any) -> str:
+    """Format an approximate rating as ``⭐ 4.5`` with a safe fallback."""
+    if isinstance(value, bool):
+        return "⭐ N/A"
+    if isinstance(value, str):
+        match = re.search(r"\d+(?:\.\d+)?", value)
+        if match is None:
+            return "⭐ N/A"
+        value = match.group()
+    try:
+        rating = float(value)
+    except (TypeError, ValueError):
+        return "⭐ N/A"
+    if not math.isfinite(rating):
+        return "⭐ N/A"
+    rating = round(max(1.0, min(5.0, rating)), 1)
+    return f"⭐ {rating:.1f}"
+
+
 # ---------------------------------------------------------------------------
 # State + sidebar
 # ---------------------------------------------------------------------------
@@ -925,8 +1122,11 @@ def init_state() -> None:
 
 def render_sidebar(
     chat_manager: ChatManager, *, key_present: bool
-) -> tuple[str, str, int, float, int]:
-    """Render sidebar controls and return (budget, language, trip_days, temp, max_tokens)."""
+) -> tuple[str, str, int, float, int, bool]:
+    """Render sidebar controls.
+
+    Returns ``(budget, language, trip_days, temperature, max_tokens, show_food_spots)``.
+    """
     with st.sidebar:
         st.markdown(
             """
@@ -1016,6 +1216,15 @@ def render_sidebar(
             key="trip_days",
             width="stretch",
         )
+        show_food_spots = st.checkbox(
+            "Show Food Spots also?",
+            value=False,
+            key="show_food_spots",
+            help=(
+                "Off: food spots appear when you ask about a place. "
+                "On: every reply includes top food spots with Google review links."
+            ),
+        )
 
         st.markdown('<div class="sidebar-divider"></div>', unsafe_allow_html=True)
 
@@ -1094,14 +1303,24 @@ def render_sidebar(
                 "It is sent separately from chat history on every request."
             )
             preview_prompt = chat_manager.build_system_prompt(
-                budget=budget, language=language, trip_days=int(trip_days)
+                budget=budget,
+                language=language,
+                trip_days=int(trip_days),
+                show_food_spots=bool(show_food_spots),
             )
             st.code(preview_prompt, language="text", wrap_lines=True)
 
         key_badge = "🟢 Gemini key detected" if key_present else "🔴 API key not set"
         st.caption(f"🤖 Model: `{resolve_model_name()}`  \n{key_badge}")
 
-    return budget, language, int(trip_days), float(temperature), int(max_tokens)
+    return (
+        budget,
+        language,
+        int(trip_days),
+        float(temperature),
+        int(max_tokens),
+        bool(show_food_spots),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1235,6 +1454,76 @@ def render_plan(plan: list[dict[str, Any]]) -> None:
         st.caption("Exact structured data returned by Gemini: day, place, timing, cost, food.")
 
 
+def render_food_spots(food_spots: list[dict[str, Any]]) -> None:
+    """Render top food spots with ratings and one-tap Google review links."""
+    spots = [spot for spot in food_spots if isinstance(spot, dict)]
+    if not spots:
+        return
+
+    cards: list[str] = []
+    for item in spots:
+        shop_raw = str(item.get("shop_name") or "").strip() or "Local food spot"
+        place_raw = str(item.get("place") or "").strip() or "Tamil Nadu"
+        famous_raw = (
+            str(item.get("famous_food") or "").strip() or "Local Tamil Nadu food"
+        )
+        rating_text = format_approx_rating(item.get("approx_rating"))
+        review_url = build_google_reviews_url(shop_raw, place_raw)
+
+        shop = html.escape(shop_raw)
+        place = html.escape(place_raw)
+        famous = html.escape(famous_raw)
+        rating = html.escape(rating_text)
+        href = html.escape(review_url, quote=True)
+        cards.append(
+            f"""
+            <div class="food-card">
+                <div class="food-card-top">
+                    <div>
+                        <div class="plan-label">Shop Name</div>
+                        <div class="food-shop">{shop}</div>
+                        <div class="food-place">📍 {place}</div>
+                    </div>
+                    <div class="food-rating">
+                        <small>Approx. Rating</small>
+                        <span>{rating}</span>
+                    </div>
+                </div>
+                <div class="food-fact">
+                    <span class="plan-ico">🍛</span>
+                    <div>
+                        <div class="plan-label">Famous Food</div>
+                        <div class="plan-value">{famous}</div>
+                    </div>
+                </div>
+                <a class="food-review-btn" href="{href}" target="_blank" rel="noopener noreferrer">Check Google Reviews</a>
+            </div>
+            """
+        )
+
+    count = len(spots)
+    spot_word = "Spot" if count == 1 else "Spots"
+    food_html = f"""
+    <div class="food-shell">
+        <div class="food-head">
+            <div>
+                <div class="food-kicker">Local Food Finder · Google Reviews</div>
+                <div class="food-title">🍽️ Top Food Spots Near This Place</div>
+            </div>
+            <span class="food-badge">{count} {spot_word}</span>
+        </div>
+        <div class="food-grid">
+            {''.join(cards)}
+        </div>
+        <div class="food-note">
+            Ratings are approximate estimates. Tap “Check Google Reviews” to open
+            Google Maps for live reviews, timings and directions.
+        </div>
+    </div>
+    """
+    st.html(food_html)
+
+
 def render_message(message: dict[str, Any], index: int) -> None:
     """Render one stored user or assistant message as a chat bubble."""
     role = message.get("role")
@@ -1251,6 +1540,9 @@ def render_message(message: dict[str, Any], index: int) -> None:
                 plan = message.get("tour_plan") or []
                 if plan:
                     render_plan(plan)
+                food_spots = message.get("food_spots") or []
+                if food_spots:
+                    render_food_spots(food_spots)
                 usage_data = message.get("usage")
                 if usage_data:
                     usage = TokenUsage.from_dict(usage_data)
@@ -1364,6 +1656,7 @@ def submit_prompt(
     trip_days: int,
     temperature: float,
     max_tokens: int,
+    show_food_spots: bool = False,
 ) -> None:
     """Send one prompt to Gemini and update chat state safely.
 
@@ -1386,7 +1679,10 @@ def submit_prompt(
 
     try:
         system_prompt = chat_manager.build_system_prompt(
-            budget=budget, language=language, trip_days=trip_days
+            budget=budget,
+            language=language,
+            trip_days=trip_days,
+            show_food_spots=show_food_spots,
         )
         api_history = chat_manager.get_api_contents()
         result = generate_tour_guide(
@@ -1420,6 +1716,7 @@ def submit_prompt(
     chat_manager.add_assistant_message(
         result.reply,
         tour_plan=result.tour_plan,
+        food_spots=getattr(result, "food_spots", []) or [],
         usage=result.usage,
         model=result.model,
     )
@@ -1447,9 +1744,14 @@ def main() -> None:
     chat_manager: ChatManager = st.session_state["chat_manager"]
     key_present = resolve_api_key() is not None
 
-    budget, language, trip_days, temperature, max_tokens = render_sidebar(
-        chat_manager, key_present=key_present
-    )
+    (
+        budget,
+        language,
+        trip_days,
+        temperature,
+        max_tokens,
+        show_food_spots,
+    ) = render_sidebar(chat_manager, key_present=key_present)
 
     render_hero()
     if not key_present:
@@ -1486,6 +1788,7 @@ def main() -> None:
                 trip_days=trip_days,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                show_food_spots=show_food_spots,
             )
         st.rerun()
 
@@ -1503,6 +1806,7 @@ def main() -> None:
                 trip_days=trip_days,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                show_food_spots=show_food_spots,
             )
         st.rerun()
 

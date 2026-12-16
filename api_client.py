@@ -3,7 +3,7 @@
 This module handles:
 - Secure API-key loading (Streamlit secrets first, then environment variables)
 - Calls to the Google Gemini API through the official ``google-genai`` SDK
-- A strict structured response contract (``reply`` + ``tour_plan`` JSON)
+- A strict structured response contract (``reply`` + ``tour_plan`` + ``food_spots`` JSON)
 - Friendly, typed error handling with bounded retries for transient failures
 - Per-message token accounting and estimated cost in Indian Rupees (INR)
 """
@@ -16,11 +16,11 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 try:  # Keep the module importable so the UI can show a friendly setup error.
     from google import genai
@@ -171,6 +171,50 @@ class TourPlanDay(BaseModel):
     food: str = Field(description="Local Tamil Nadu food or restaurant suggestion for this day.")
 
 
+class FoodSpot(BaseModel):
+    """One recommended food spot near the destination the traveller asked about."""
+
+    shop_name: str = Field(
+        description="Name of a real, well-known food shop or restaurant near the place."
+    )
+    famous_food: str = Field(
+        description="The dish or dishes the shop is famous for, for example 'Jigarthanda' or 'Parotta'."
+    )
+    approx_rating: float = Field(
+        ge=1.0,
+        le=5.0,
+        description=(
+            "Approximate Google-style rating from 1.0 to 5.0, for example 4.5. "
+            "This is an estimate, not live data."
+        ),
+    )
+    place: str = Field(
+        description=(
+            "City, town, or area where the shop is located, for example 'Madurai'. "
+            "Used to build the Google Maps review search link."
+        ),
+    )
+
+    @field_validator("approx_rating", mode="before")
+    @classmethod
+    def _normalise_rating(cls, value: Any) -> Any:
+        """Accept ratings like 4.5, '4.5', or '⭐ 4.5' and keep them in 1.0-5.0."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            match = re.search(r"\d+(?:\.\d+)?", value)
+            if match is None:
+                return value
+            value = match.group()
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return value
+        if not math.isfinite(numeric):
+            return value
+        return round(max(1.0, min(5.0, numeric)), 1)
+
+
 class GuideResponse(BaseModel):
     """Strict JSON shape returned by Gemini for every chat turn."""
 
@@ -186,6 +230,18 @@ class GuideResponse(BaseModel):
             "Use an empty list for ordinary questions."
         )
     )
+    food_spots: list[FoodSpot] = Field(
+        description=(
+            "Top 3-4 food spots near the place the traveller asks about. "
+            "Always fill this when Show Food Spots mode is ON. "
+            "Use an empty list for greetings with no place context."
+        )
+    )
+
+    @field_validator("food_spots", mode="before")
+    @classmethod
+    def _none_food_spots_to_empty(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 @dataclass
@@ -196,6 +252,7 @@ class GuideResult:
     tour_plan: list[dict[str, Any]]
     usage: "TokenUsage"
     model: str
+    food_spots: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -404,18 +461,13 @@ def resolve_model_name(model: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def parse_guide_response(
-    raw_text: str | None, *, max_plan_days: int | None = None
-) -> tuple[str, list[dict[str, Any]]]:
-    """Validate and normalise Gemini's JSON into ``(reply, tour_plan)``.
-
-    Every plan entry always has exactly these keys:
-    ``day``, ``place``, ``timing``, ``cost``, ``food``.
-
-    Raises:
-        StructuredResponseError: if the payload is missing, invalid, or not
-            shaped like :class:`GuideResponse`.
-    """
+def _parse_guide_payload(
+    raw_text: str | None,
+    *,
+    max_plan_days: int | None = None,
+    max_food_spots: int | None = None,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate Gemini's JSON into ``(reply, tour_plan, food_spots)``."""
     if raw_text is None or not str(raw_text).strip():
         raise StructuredResponseError(
             STRUCTURED_ERROR_MESSAGE, debug_detail="Gemini returned an empty response."
@@ -440,6 +492,10 @@ def parse_guide_response(
             STRUCTURED_ERROR_MESSAGE,
             debug_detail=f"Expected a JSON object, got {type(payload).__name__}.",
         )
+
+    # Backward compatibility: older payloads did not include `food_spots`.
+    if "food_spots" not in payload or payload.get("food_spots") is None:
+        payload = {**payload, "food_spots": []}
 
     try:
         parsed = GuideResponse.model_validate(payload)
@@ -471,7 +527,58 @@ def parse_guide_response(
             }
         )
 
+    spot_limit = None if max_food_spots is None else max(0, int(max_food_spots))
+    food_spots: list[dict[str, Any]] = []
+    for item in parsed.food_spots:
+        if spot_limit is not None and len(food_spots) >= spot_limit:
+            break
+        shop_name = item.shop_name.strip()
+        if not shop_name:
+            continue
+        food_spots.append(
+            {
+                "shop_name": shop_name,
+                "famous_food": item.famous_food.strip() or "Local Tamil Nadu food",
+                "approx_rating": round(float(item.approx_rating), 1),
+                "place": item.place.strip() or "Tamil Nadu",
+            }
+        )
+
+    return reply, plan, food_spots
+
+
+def parse_guide_response(
+    raw_text: str | None, *, max_plan_days: int | None = None
+) -> tuple[str, list[dict[str, Any]]]:
+    """Validate and normalise Gemini's JSON into ``(reply, tour_plan)``.
+
+    Every plan entry always has exactly these keys:
+    ``day``, ``place``, ``timing``, ``cost``, ``food``.
+
+    Raises:
+        StructuredResponseError: if the payload is missing, invalid, or not
+            shaped like :class:`GuideResponse`.
+    """
+    reply, plan, _ = _parse_guide_payload(raw_text, max_plan_days=max_plan_days)
     return reply, plan
+
+
+def parse_guide_response_full(
+    raw_text: str | None,
+    *,
+    max_plan_days: int | None = None,
+    max_food_spots: int | None = None,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate Gemini's JSON and return ``(reply, tour_plan, food_spots)``.
+
+    Each food spot has exactly these keys:
+    ``shop_name``, ``famous_food``, ``approx_rating``, ``place``.
+    """
+    return _parse_guide_payload(
+        raw_text,
+        max_plan_days=max_plan_days,
+        max_food_spots=max_food_spots,
+    )
 
 
 def _finish_reason_text(finish_reason: Any) -> str:
@@ -533,6 +640,7 @@ def _process_response(
     *,
     model: str,
     max_plan_days: int | None,
+    max_food_spots: int | None = None,
     contents: Sequence[Mapping[str, Any]],
     system_prompt: str,
 ) -> GuideResult:
@@ -566,14 +674,24 @@ def _process_response(
             STRUCTURED_ERROR_MESSAGE, debug_detail=f"response.text failed: {exc}"
         ) from exc
 
-    reply, plan = parse_guide_response(raw_text, max_plan_days=max_plan_days)
+    reply, plan, food_spots = parse_guide_response_full(
+        raw_text,
+        max_plan_days=max_plan_days,
+        max_food_spots=max_food_spots,
+    )
     usage = _extract_usage(
         response,
         contents=contents,
         system_prompt=system_prompt,
         response_text=str(raw_text or ""),
     )
-    return GuideResult(reply=reply, tour_plan=plan, usage=usage, model=model)
+    return GuideResult(
+        reply=reply,
+        tour_plan=plan,
+        food_spots=food_spots,
+        usage=usage,
+        model=model,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -781,6 +899,7 @@ def generate_tour_guide(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     *,
     max_plan_days: int | None = None,
+    max_food_spots: int | None = None,
     api_key: str | None = None,
     model: str | None = None,
     client: Any | None = None,
@@ -797,6 +916,7 @@ def generate_tour_guide(
         max_tokens: Maximum output tokens for the JSON response.
         max_plan_days: Trim ``tour_plan`` to this many days (the sidebar's
             Trip Days preference).
+        max_food_spots: Optional cap on the number of ``food_spots`` returned.
         api_key: Optional explicit key (mainly for tests).
         model: Optional explicit model name.
         client: Optional pre-built SDK client (dependency injection for tests).
@@ -872,6 +992,7 @@ def generate_tour_guide(
                 response,
                 model=active_model,
                 max_plan_days=max_plan_days,
+                max_food_spots=max_food_spots,
                 contents=contents,
                 system_prompt=system_prompt,
             )

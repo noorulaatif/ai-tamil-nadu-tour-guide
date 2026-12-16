@@ -1,7 +1,7 @@
 # 🛕 AI Tamil Nadu Tour Guide Chat App
 **live demo**: https://ai-tamil-nadu-tour-guide-pza6yuhodvxjjior588e8n.streamlit.app/
 
-A friendly, mobile-first Streamlit chat app powered by **Google Gemini**. It answers Tamil Nadu travel questions in **Tamil, English, or Tanglish**, returns validated **JSON tour plans**, remembers multiple conversations, and tracks token usage and estimated cost in **Indian Rupees (₹)**.
+A friendly, mobile-first Streamlit chat app powered by **Google Gemini**. It answers Tamil Nadu travel questions in **Tamil, English, or Tanglish**, returns validated **JSON tour plans**, suggests **top food spots with Google review links**, remembers multiple conversations, and tracks token usage and estimated cost in **Indian Rupees (₹)**.
 
 The guide persona is a warm local expert from Madurai:
 
@@ -17,12 +17,13 @@ The guide persona is a warm local expert from Madurai:
 | 🧭 Gemini integration | Official `google-genai` SDK, `gemini-3.5-flash-lite` by default, structured JSON output via Pydantic |
 | 🔐 Secure auth | Reads `st.secrets["GEMINI_API_KEY"]` first, then `GEMINI_API_KEY` from `.env`/environment — never hardcoded |
 | 🗂️ Conversation management | Sidebar Chat History, New Chat, Clear Chat, Delete Chat; several chats per session |
-| 🎛️ Custom instructions | Budget **Low/Medium/High**, Language **Tamil/English/Tanglish**, Trip Days **1/2/3** |
+| 🎛️ Custom instructions | Budget **Low/Medium/High**, Language **Tamil/English/Tanglish**, Trip Days **1/2/3**, **Show Food Spots also?** checkbox |
 | ⚙️ Model controls | Temperature **0.0–1.0**, Max Tokens **100–1000** |
 | 📊 Cost Tracker | Total tokens, input/output split, estimated total cost in ₹, per-message meta |
 | 🛡️ Friendly failures | Missing key, auth, quota, network, timeout, 5xx, blocked content, truncated JSON — all handled without a crash |
 | 🔁 Safe retry | Failed prompt is rolled back from history, shown with a **Try Again** button |
 | 📦 Structured plans | Plan cards rendered from JSON + a raw JSON expander for verification |
+| 🍽️ Food Spot Finder | **🍽️ Top Food Spots Near This Place** cards with Shop Name, Famous Food, approximate **⭐ rating**, and a **Check Google Reviews** link to Google Maps (`shop name + place name`). Appears automatically for place questions; ticking **Show Food Spots also?** makes every reply include food spots |
 
 ---
 
@@ -67,8 +68,8 @@ The guide persona is a warm local expert from Madurai:
    - the system prompt (base persona + custom instructions + JSON rules), and
    - a bounded conversation history (last 12 messages, starting with a user turn).
 3. `generate_tour_guide()` calls Gemini with `response_mime_type="application/json"` and a `GuideResponse` schema.
-4. The JSON is validated with Pydantic, day numbers are normalised, and the plan is capped at the selected Trip Days.
-5. The assistant reply, plan, model name, and token usage are stored in the conversation.
+4. The JSON is validated with Pydantic, day numbers are normalised, the plan is capped at the selected Trip Days, and food spots are normalised (ratings rounded to 1.0–5.0).
+5. The assistant reply, plan, food spots, model name, and token usage are stored in the conversation and rendered as plan cards + food spot cards with Google review links.
 6. Streamlit renders chat bubbles, plan cards, the raw JSON, and updates the Cost Tracker.
 
 ### Why this split?
@@ -214,9 +215,9 @@ Open the URL Streamlit prints (usually `http://localhost:8501`).
 | # | Objective | Implementation | Where |
 | --- | --- | --- | --- |
 | 1 | **Integrate Gemini with secure authentication** | Official `google-genai` SDK; `st.secrets` first, `.env`/env fallback; no key in code; friendly missing-key/auth messages | `api_client.py` → `resolve_api_key()`, `_create_sdk_client()`, `generate_tour_guide()` |
-| 2 | **Manage conversations and custom instructions** | Multiple stored conversations, sidebar history, New/Clear/Delete, title auto-naming, last-12-message window; Budget, Language, Trip Days feed the system prompt | `chat_manager.py`; `app.py` → `render_sidebar()`, `submit_prompt()` |
-| 3 | **Structured responses, error handling, cost tracking** | Pydantic `GuideResponse` + JSON MIME schema; normalised plan contract; typed errors, bounded retries, rollback + Retry; usage metadata → ₹ estimate and session totals | `api_client.py`; `chat_manager.py` → `Conversation.usage`, `total_usage()`; `app.py` → Cost Tracker |
-| 4 | **Clean chat UI + deployment readiness** | Chat bubbles, avatars, quick prompts, plan cards, raw JSON, responsive CSS, large buttons, mobile sidebar auto-collapse; pinned requirements + secrets template + cloud steps | `app.py`, `.streamlit/`, `requirements.txt`, this README |
+| 2 | **Manage conversations and custom instructions** | Multiple stored conversations, sidebar history, New/Clear/Delete, title auto-naming, last-12-message window; Budget, Language, Trip Days, Show Food Spots also? feed the system prompt | `chat_manager.py`; `app.py` → `render_sidebar()`, `submit_prompt()` |
+| 3 | **Structured responses, error handling, cost tracking** | Pydantic `GuideResponse` + JSON MIME schema; normalised plan + food-spot contract; typed errors, bounded retries, rollback + Retry; usage metadata → ₹ estimate and session totals | `api_client.py`; `chat_manager.py` → `Conversation.usage`, `total_usage()`; `app.py` → Cost Tracker |
+| 4 | **Clean chat UI + deployment readiness** | Chat bubbles, avatars, quick prompts, plan cards, food spot cards with Google review links, raw JSON, responsive CSS, large buttons, mobile sidebar auto-collapse; pinned requirements + secrets template + cloud steps | `app.py`, `.streamlit/`, `requirements.txt`, this README |
 
 ---
 
@@ -242,6 +243,20 @@ Gemini must return **only** this shape (enforced with `response_mime_type="appli
       "cost": "₹400 including local travel",
       "food": "Parotta and salna"
     }
+  ],
+  "food_spots": [
+    {
+      "shop_name": "Murugan Idli Shop",
+      "famous_food": "Idli and Jigarthanda",
+      "approx_rating": 4.5,
+      "place": "Madurai"
+    },
+    {
+      "shop_name": "Konar Mess",
+      "famous_food": "Kari Dosa",
+      "approx_rating": 4.3,
+      "place": "Madurai"
+    }
   ]
 }
 ```
@@ -251,8 +266,11 @@ Gemini must return **only** this shape (enforced with `response_mime_type="appli
 - `reply` — friendly answer in the chosen language; plain text/light markdown, never raw JSON.
 - `tour_plan` — `[]` for ordinary questions; populated only for itinerary/trip-plan requests.
 - Each plan object always has exactly: `day`, `place`, `timing`, `cost`, `food`.
+- `food_spots` — 3–4 real food spots near the place the traveller asks about, each with exactly `shop_name`, `famous_food`, `approx_rating` (1.0–5.0, approximate), and `place`. With **Show Food Spots also?** ticked, Gemini fills it on every reply; otherwise it fills it for place questions and uses `[]` for greetings without place context.
+- The app renders `food_spots` under **🍽️ Top Food Spots Near This Place** with a **Check Google Reviews** link to `https://www.google.com/maps/search/?api=1&query=<shop name + place name>` (URL-encoded).
 - The server **renumbers days from 1** and trims the plan to the selected **Trip Days** (1–3).
-- Blank plan fields receive safe fallbacks (`Tamil Nadu`, `Flexible`, `Cost not specified`, `Local Tamil Nadu food`).
+- Blank plan fields receive safe fallbacks (`Tamil Nadu`, `Flexible`, `Cost not specified`, `Local Tamil Nadu food`); blank shop names are skipped and ratings are rounded/clamped to 1.0–5.0.
+- Older payloads without `food_spots` still validate and default to an empty list.
 - If the reply is malformed/empty, the app shows a friendly structured-response error instead of crashing.
 - Assistant turns are stored back into history in this same JSON shape, so follow-up questions stay consistent.
 
@@ -348,13 +366,13 @@ Run the full suite:
 python -m unittest discover -s tests -v
 ```
 
-**68 tests** currently cover:
+**78 tests** currently cover:
 
 | Test file | Coverage |
 | --- | --- |
-| `tests/test_api_client.py` | JSON contract parsing, fences, day trimming/renumbering, cost math, env pricing, secret priority, usage fallback, thinking tokens, retries, error mapping, missing key |
-| `tests/test_chat_manager.py` | Message validation, titles, rollback, multi-chat switching/deleting/clearing, bounded/alternating history, prompts, session totals, export safety |
-| `tests/test_app.py` | Empty state, missing-key error + Retry, successful reply + plan cards + metrics, follow-up context, settings wiring, Clear Chat, New Chat, rate-limit/unexpected failures |
+| `tests/test_api_client.py` | JSON contract parsing, food-spot parsing/rating normalisation/backward compatibility, fences, day trimming/renumbering, cost math, env pricing, secret priority, usage fallback, thinking tokens, retries, error mapping, missing key |
+| `tests/test_chat_manager.py` | Message validation, titles, rollback, multi-chat switching/deleting/clearing, bounded/alternating history, prompts including Food Spots mode, session totals, export safety |
+| `tests/test_app.py` | Empty state, missing-key error + Retry, successful reply + plan cards + metrics, food spot section + Google review URLs, Show Food Spots checkbox wiring, follow-up context, settings wiring, Clear Chat, New Chat, rate-limit/unexpected failures |
 
 No real API key is needed: tests inject a fake SDK client and patch `api_client` at the module boundary. Streamlit UI tests use `streamlit.testing.v1.AppTest`.
 
@@ -377,6 +395,7 @@ UI defaults:
 | Budget | Medium | Low / Medium / High |
 | Language | Tanglish | Tamil / English / Tanglish |
 | Trip Days | 2 | 1 / 2 / 3 |
+| Show Food Spots also? | Unchecked (automatic for place questions) | On / Off |
 | Temperature | 0.50 | 0.00–1.00, step 0.05 |
 | Max Tokens | 700 | 100–1000, step 50 |
 
@@ -390,11 +409,11 @@ The key is **never hardcoded**. `resolve_api_key()` checks `st.secrets["GEMINI_A
 
 ### 2. Why use a structured JSON response instead of plain text?
 
-A fixed contract (`reply` + `tour_plan`) makes the response reliable and testable. Gemini is called with `response_mime_type="application/json"` and a Pydantic `GuideResponse` schema, so the app can validate every field with Pydantic rather than relying on fragile string/regex parsing. Validated plans render as consistent cards and raw JSON, while malformed output raises a typed `StructuredResponseError` and shows a friendly message. Day numbers are renumbered and plans are trimmed to the selected trip length.
+A fixed contract (`reply` + `tour_plan` + `food_spots`) makes the response reliable and testable. Gemini is called with `response_mime_type="application/json"` and a Pydantic `GuideResponse` schema, so the app can validate every field with Pydantic rather than relying on fragile string/regex parsing. Validated plans render as consistent cards and raw JSON, food spots render as cards with Google review links, and malformed output raises a typed `StructuredResponseError` and shows a friendly message. Day numbers are renumbered and plans are trimmed to the selected trip length.
 
 ### 3. How does the app manage conversations without unbounded token growth?
 
-`ChatManager` stores multiple `Conversation` objects in Streamlit session state. Each has its own messages, title, timestamps, and usage. The sidebar lists conversations and supports switching, New Chat, Clear Chat, and Delete Chat (always keeping at least one). When calling Gemini, `get_api_contents()` sends only the **last 12 messages**, starts on a user turn, merges consecutive same-role turns, and serialises assistant turns as compact JSON. The system prompt is sent separately, not repeated inside history. Together with `max_output_tokens` and disabled thinking, this bounds prompt and output cost.
+`ChatManager` stores multiple `Conversation` objects in Streamlit session state. Each has its own messages, title, timestamps, and usage. The sidebar lists conversations and supports switching, New Chat, Clear Chat, and Delete Chat (always keeping at least one). When calling Gemini, `get_api_contents()` sends only the **last 12 messages**, starts on a user turn, merges consecutive same-role turns, and serialises assistant turns as compact JSON. The system prompt is sent separately, not repeated inside history. Together with `max_output_tokens` and minimal thinking, this bounds prompt and output cost.
 
 ### 4. What happens when the Gemini API fails?
 

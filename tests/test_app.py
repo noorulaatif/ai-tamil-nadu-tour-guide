@@ -7,6 +7,7 @@ tests never touch the network or need a real API key.
 
 from __future__ import annotations
 
+import html
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,7 +23,12 @@ from api_client import (
     RateLimitError,
     TokenUsage,
 )
-from app import format_inr, format_usage_meta
+from app import (
+    build_google_reviews_url,
+    format_approx_rating,
+    format_inr,
+    format_usage_meta,
+)
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
 
@@ -43,10 +49,26 @@ PLAN = [
     },
 ]
 
+FOOD_SPOTS = [
+    {
+        "shop_name": "Murugan Idli Shop",
+        "famous_food": "Idli and Jigarthanda",
+        "approx_rating": 4.5,
+        "place": "Madurai",
+    },
+    {
+        "shop_name": "Konar Mess",
+        "famous_food": "Kari Dosa",
+        "approx_rating": 4.3,
+        "place": "Madurai",
+    },
+]
+
 USAGE = TokenUsage.from_token_counts(800, 200, pricing=Pricing())
 RESULT = GuideResult(
     reply="Vanakkam! Here is your two-day Madurai plan.",
     tour_plan=PLAN,
+    food_spots=FOOD_SPOTS,
     usage=USAGE,
     model="gemini-3.5-flash-lite",
 )
@@ -74,6 +96,23 @@ class FormattingHelperTest(unittest.TestCase):
         estimated = TokenUsage.from_token_counts(10, 20, estimated=True, pricing=Pricing())
         self.assertIn("estimated", format_usage_meta(estimated))
 
+    def test_google_reviews_url_uses_shop_and_place(self) -> None:
+        self.assertEqual(
+            build_google_reviews_url("Murugan Idli Shop", "Madurai"),
+            "https://www.google.com/maps/search/?api=1&query=Murugan+Idli+Shop+Madurai",
+        )
+        self.assertEqual(
+            build_google_reviews_url("  A2B & Co  ", " Kodaikanal "),
+            "https://www.google.com/maps/search/?api=1&query=A2B+%26+Co+Kodaikanal",
+        )
+
+    def test_format_approx_rating(self) -> None:
+        self.assertEqual(format_approx_rating(4.5), "⭐ 4.5")
+        self.assertEqual(format_approx_rating("⭐ 4.56"), "⭐ 4.6")
+        self.assertEqual(format_approx_rating(9), "⭐ 5.0")
+        self.assertEqual(format_approx_rating("not a number"), "⭐ N/A")
+        self.assertEqual(format_approx_rating(True), "⭐ N/A")
+
 
 class EmptyStateTest(unittest.TestCase):
     def test_empty_state_welcome_and_zero_cost(self) -> None:
@@ -98,6 +137,10 @@ class EmptyStateTest(unittest.TestCase):
             any("🟢 Gemini key detected" in caption.value for caption in at.caption)
         )
         self.assertFalse(any("One quick setup step" in m.value for m in at.markdown))
+        self.assertEqual(
+            [(box.label, box.value) for box in at.checkbox],
+            [("Show Food Spots also?", False)],
+        )
 
     def test_missing_key_shows_setup_help_and_friendly_error(self) -> None:
         with patch("api_client.resolve_api_key", return_value=None):
@@ -176,6 +219,7 @@ class SuccessfulChatTest(unittest.TestCase):
         messages = manager.get_messages()
         self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
         self.assertEqual(messages[1]["tour_plan"], PLAN)
+        self.assertEqual(messages[1]["food_spots"], FOOD_SPOTS)
         self.assertEqual(messages[1]["usage"]["total_tokens"], 1000)
         self.assertEqual(manager.active_conversation.title, "Plan a 2-day Madurai trip")
 
@@ -212,8 +256,77 @@ class SuccessfulChatTest(unittest.TestCase):
         self.assertIn("Medium — comfortable but sensible", call["system_prompt"])
         self.assertIn("Tanglish —", call["system_prompt"])
         self.assertIn("exactly 2 entries", call["system_prompt"])
+        self.assertIn("Show Food Spots mode: OFF", call["system_prompt"])
         self.assertEqual(call["messages"][-1]["role"], "user")
         self.assertIn("Plan a 2-day Madurai trip", call["messages"][-1]["parts"][0]["text"])
+
+    def test_food_spots_section_and_google_review_links_are_rendered(self) -> None:
+        at, _ = self._successful_app()
+
+        html_blocks = [block.value for block in at.get("html")]
+        self.assertEqual(len(html_blocks), 2)
+        plan_html, food_html = html_blocks
+
+        self.assertNotIn("Top Food Spots", plan_html)
+        self.assertIn("🍽️ Top Food Spots Near This Place", food_html)
+        self.assertIn("Shop Name", food_html)
+        self.assertIn("Famous Food", food_html)
+        self.assertIn("Approx. Rating", food_html)
+        self.assertIn("Murugan Idli Shop", food_html)
+        self.assertIn("Konar Mess", food_html)
+        self.assertIn("Idli and Jigarthanda", food_html)
+        self.assertIn("⭐ 4.5", food_html)
+        self.assertIn("⭐ 4.3", food_html)
+        self.assertEqual(food_html.count(">Check Google Reviews</a>"), 2)
+
+        decoded = html.unescape(food_html)
+        self.assertIn(
+            "https://www.google.com/maps/search/?api=1&query=Murugan+Idli+Shop+Madurai",
+            decoded,
+        )
+        self.assertIn(
+            "https://www.google.com/maps/search/?api=1&query=Konar+Mess+Madurai",
+            decoded,
+        )
+        self.assertEqual(food_html.count('target="_blank"'), 2)
+        self.assertEqual(food_html.count('rel="noopener noreferrer"'), 2)
+
+    def test_show_food_spots_checkbox_turns_on_always_mode(self) -> None:
+        with patch("api_client.resolve_api_key", return_value="test-key"), patch(
+            "api_client.generate_tour_guide", return_value=RESULT
+        ) as generate:
+            at = new_app().run()
+            checkbox = at.checkbox(key="show_food_spots")
+            self.assertEqual(checkbox.label, "Show Food Spots also?")
+            self.assertFalse(checkbox.value)
+            at.checkbox(key="show_food_spots").check().run()
+            self.assertTrue(at.checkbox(key="show_food_spots").value)
+            at.chat_input[0].set_value("Tell me about Kodaikanal").run()
+
+        call = generate.call_args.kwargs
+        self.assertIn("Show Food Spots mode: ON", call["system_prompt"])
+        self.assertIn("ALWAYS fill `food_spots`", call["system_prompt"])
+
+    def test_no_food_section_when_model_returns_no_spots(self) -> None:
+        no_food = GuideResult(
+            reply="Vanakkam!",
+            tour_plan=PLAN,
+            food_spots=[],
+            usage=USAGE,
+            model="gemini-3.5-flash-lite",
+        )
+        with patch("api_client.resolve_api_key", return_value="test-key"), patch(
+            "api_client.generate_tour_guide", return_value=no_food
+        ):
+            at = new_app().run()
+            at.chat_input[0].set_value("Plan a Madurai trip").run()
+
+        html_blocks = [block.value for block in at.get("html")]
+        self.assertEqual(len(html_blocks), 1)
+        self.assertNotIn("Top Food Spots", html_blocks[0])
+        self.assertEqual(
+            at.session_state["chat_manager"].get_messages()[1]["food_spots"], []
+        )
 
     def test_follow_up_includes_previous_model_turn(self) -> None:
         at, _ = self._successful_app()

@@ -79,14 +79,24 @@ class ChatManagerBasicsTest(unittest.TestCase):
                 "food": "Jigarthanda",
             }
         ]
+        food_spots = [
+            {
+                "shop_name": "Murugan Idli Shop",
+                "famous_food": "Jigarthanda",
+                "approx_rating": 4.5,
+                "place": "Madurai",
+            }
+        ]
         message = self.manager.add_assistant_message(
             "Vanakkam! Here is your plan.",
             tour_plan=plan,
+            food_spots=food_spots,
             usage=token_usage,
             model="gemini-3.5-flash-lite",
         )
         self.assertEqual(message["role"], "assistant")
         self.assertEqual(message["tour_plan"], plan)
+        self.assertEqual(message["food_spots"], food_spots)
         self.assertEqual(message["usage"]["total_tokens"], 1020)
         self.assertAlmostEqual(self.manager.active_usage().total_tokens, 1020)
 
@@ -110,6 +120,14 @@ class HistoryFormattingTest(unittest.TestCase):
                     "food": "Kari dosa",
                 }
             ],
+            food_spots=[
+                {
+                    "shop_name": "Konar Mess",
+                    "famous_food": "Kari Dosa",
+                    "approx_rating": 4.3,
+                    "place": "Madurai",
+                }
+            ],
         )
         manager.add_user_message("What should I eat on day 2?")
 
@@ -118,6 +136,7 @@ class HistoryFormattingTest(unittest.TestCase):
         model_payload = json.loads(contents[1]["parts"][0]["text"])
         self.assertEqual(model_payload["reply"], "Vanakkam! Plan ready.")
         self.assertEqual(model_payload["tour_plan"][0]["day"], 1)
+        self.assertEqual(model_payload["food_spots"][0]["shop_name"], "Konar Mess")
 
     def test_history_is_trimmed_and_starts_with_user(self) -> None:
         manager = ChatManager()
@@ -162,11 +181,23 @@ class HistoryFormattingTest(unittest.TestCase):
 
     def test_assistant_history_text_is_valid_json(self) -> None:
         text = assistant_history_text(
-            {"content": "Namaskaram", "tour_plan": [{"day": 1, "place": "Madurai"}]}
+            {
+                "content": "Namaskaram",
+                "tour_plan": [{"day": 1, "place": "Madurai"}],
+                "food_spots": [
+                    {
+                        "shop_name": "Murugan Idli Shop",
+                        "famous_food": "Idli",
+                        "approx_rating": 4.5,
+                        "place": "Madurai",
+                    }
+                ],
+            }
         )
         payload = json.loads(text)
         self.assertEqual(payload["reply"], "Namaskaram")
         self.assertEqual(payload["tour_plan"][0]["place"], "Madurai")
+        self.assertEqual(payload["food_spots"][0]["shop_name"], "Murugan Idli Shop")
 
 
 class CustomInstructionTest(unittest.TestCase):
@@ -182,8 +213,28 @@ class CustomInstructionTest(unittest.TestCase):
         self.assertIn("response format (strict)", prompt.lower())
         self.assertIn('"reply"', prompt)
         self.assertIn('"tour_plan"', prompt)
-        for key in ("day", "place", "timing", "cost", "food"):
+        self.assertIn('"food_spots"', prompt)
+        for key in (
+            "day",
+            "place",
+            "timing",
+            "cost",
+            "food",
+            "shop_name",
+            "famous_food",
+            "approx_rating",
+        ):
             self.assertIn(f'"{key}"', prompt)
+        self.assertIn("Show Food Spots mode: OFF", prompt)
+        self.assertIn("when the traveller asks about any place", prompt)
+
+    def test_show_food_spots_mode_is_always_on(self) -> None:
+        prompt = self.manager.build_system_prompt(
+            "Medium", "Tanglish", 2, show_food_spots=True
+        )
+        self.assertIn("Show Food Spots mode: ON", prompt)
+        self.assertIn("ALWAYS fill `food_spots`", prompt)
+        self.assertTrue(prompt.startswith(BASE_SYSTEM_PROMPT))
 
     def test_single_day_grammar_and_json_braces(self) -> None:
         prompt = self.manager.build_system_prompt()

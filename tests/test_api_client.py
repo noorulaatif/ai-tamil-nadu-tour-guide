@@ -34,6 +34,7 @@ from api_client import (
     estimate_tokens,
     generate_tour_guide,
     parse_guide_response,
+    parse_guide_response_full,
     resolve_api_key,
     resolve_model_name,
 )
@@ -54,6 +55,20 @@ VALID_REPLY = {
             "timing": "9:00 AM - 12:00 PM",
             "cost": "₹400",
             "food": "Parotta and salna",
+        },
+    ],
+    "food_spots": [
+        {
+            "shop_name": "Murugan Idli Shop",
+            "famous_food": "Idli and Jigarthanda",
+            "approx_rating": 4.5,
+            "place": "Madurai",
+        },
+        {
+            "shop_name": "Konar Mess",
+            "famous_food": "Kari Dosa",
+            "approx_rating": 4.3,
+            "place": "Madurai",
         },
     ],
 }
@@ -170,6 +185,100 @@ class ParseGuideResponseTest(unittest.TestCase):
             with self.subTest(payload=payload):
                 with self.assertRaises(StructuredResponseError):
                     parse_guide_response(payload)
+
+
+class FoodSpotParsingTest(unittest.TestCase):
+    def test_food_spots_follow_exact_contract(self) -> None:
+        reply, plan, spots = parse_guide_response_full(VALID_JSON)
+        self.assertEqual(reply, VALID_REPLY["reply"])
+        self.assertEqual(len(plan), 2)
+        self.assertEqual(len(spots), 2)
+        for spot in spots:
+            self.assertEqual(
+                list(spot.keys()),
+                ["shop_name", "famous_food", "approx_rating", "place"],
+            )
+        self.assertEqual(spots[0]["shop_name"], "Murugan Idli Shop")
+        self.assertEqual(spots[0]["famous_food"], "Idli and Jigarthanda")
+        self.assertEqual(spots[0]["approx_rating"], 4.5)
+        self.assertEqual(spots[0]["place"], "Madurai")
+
+    def test_rating_strings_are_normalised_and_clamped(self) -> None:
+        payload = {
+            "reply": "Try these spots!",
+            "tour_plan": [],
+            "food_spots": [
+                {
+                    "shop_name": "A2B Veg Restaurant",
+                    "famous_food": "Filter coffee",
+                    "approx_rating": "⭐ 4.56",
+                    "place": "Kodaikanal",
+                },
+                {
+                    "shop_name": "Hilltop Cafe",
+                    "famous_food": "Sandwich",
+                    "approx_rating": 7,
+                    "place": "Kodaikanal",
+                },
+                {
+                    "shop_name": "Tiny Tea Stall",
+                    "famous_food": "Tea",
+                    "approx_rating": 0.2,
+                    "place": "",
+                },
+            ],
+        }
+        _, _, spots = parse_guide_response_full(json.dumps(payload))
+        self.assertEqual([spot["approx_rating"] for spot in spots], [4.6, 5.0, 1.0])
+        self.assertEqual(spots[2]["place"], "Tamil Nadu")
+
+    def test_old_payload_without_food_spots_still_works(self) -> None:
+        payload = {
+            "reply": "Old reply",
+            "tour_plan": [],
+        }
+        reply, plan, spots = parse_guide_response_full(json.dumps(payload))
+        self.assertEqual(reply, "Old reply")
+        self.assertEqual(plan, [])
+        self.assertEqual(spots, [])
+
+        null_payload = {
+            "reply": "Null spots",
+            "tour_plan": [],
+            "food_spots": None,
+        }
+        _, _, null_spots = parse_guide_response_full(json.dumps(null_payload))
+        self.assertEqual(null_spots, [])
+
+    def test_blank_shop_names_are_skipped_and_spots_can_be_trimmed(self) -> None:
+        payload = {
+            "reply": "Eat well!",
+            "tour_plan": [],
+            "food_spots": [
+                {
+                    "shop_name": "  ",
+                    "famous_food": "Dosa",
+                    "approx_rating": 4.0,
+                    "place": "Madurai",
+                },
+                {
+                    "shop_name": "Shop One",
+                    "famous_food": "",
+                    "approx_rating": 4.2,
+                    "place": "Madurai",
+                },
+                {
+                    "shop_name": "Shop Two",
+                    "famous_food": "Parotta",
+                    "approx_rating": 4.1,
+                    "place": "Madurai",
+                },
+            ],
+        }
+        _, _, spots = parse_guide_response_full(json.dumps(payload), max_food_spots=1)
+        self.assertEqual(len(spots), 1)
+        self.assertEqual(spots[0]["shop_name"], "Shop One")
+        self.assertEqual(spots[0]["famous_food"], "Local Tamil Nadu food")
 
 
 class UsageAndPricingTest(unittest.TestCase):
@@ -298,6 +407,8 @@ class GenerateTourGuideSuccessTest(unittest.TestCase):
         self.assertIsInstance(result, GuideResult)
         self.assertEqual(result.reply, VALID_REPLY["reply"])
         self.assertEqual(len(result.tour_plan), 2)
+        self.assertEqual(len(result.food_spots), 2)
+        self.assertEqual(result.food_spots[0]["shop_name"], "Murugan Idli Shop")
         self.assertEqual(result.model, "gemini-3.5-flash-lite")
         self.assertEqual(result.usage.prompt_tokens, 800)
         self.assertEqual(result.usage.completion_tokens, 200)
@@ -311,6 +422,12 @@ class GenerateTourGuideSuccessTest(unittest.TestCase):
         self.assertEqual(call["config"].temperature, 0.4)
         self.assertEqual(call["config"].max_output_tokens, 700)
         self.assertEqual(call["config"].response_mime_type, "application/json")
+        schema = call["config"].response_schema
+        self.assertIn("food_spots", schema.model_fields)
+        self.assertEqual(
+            list(schema.model_fields["food_spots"].annotation.__args__[0].model_fields),
+            ["shop_name", "famous_food", "approx_rating", "place"],
+        )
         self.assertEqual(
             call["config"].thinking_config.thinking_level.name, "MINIMAL"
         )

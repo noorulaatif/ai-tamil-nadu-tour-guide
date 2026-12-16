@@ -86,12 +86,14 @@ def make_chat_title(text: str, limit: int = MAX_CHAT_TITLE_CHARS) -> str:
 def assistant_history_text(message: dict[str, Any]) -> str:
     """Serialise an assistant message as JSON for the model's history.
 
-    Previous assistant turns use the same ``{reply, tour_plan}`` contract as the
-    structured response, so the model sees its earlier day plans consistently.
+    Previous assistant turns use the same ``{reply, tour_plan, food_spots}``
+    contract as the structured response, so the model sees its earlier day
+    plans and food recommendations consistently.
     """
     payload = {
         "reply": message.get("content", ""),
         "tour_plan": message.get("tour_plan") or [],
+        "food_spots": message.get("food_spots") or [],
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
@@ -258,10 +260,11 @@ class ChatManager:
         content: str,
         *,
         tour_plan: list[dict[str, Any]] | None = None,
+        food_spots: list[dict[str, Any]] | None = None,
         usage: TokenUsage | None = None,
         model: str = "",
     ) -> dict[str, Any]:
-        """Append the assistant's validated reply, plan, and token usage."""
+        """Append the assistant's validated reply, plan, food spots, and usage."""
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Assistant message cannot be empty.")
 
@@ -271,6 +274,7 @@ class ChatManager:
             "role": "assistant",
             "content": content.strip(),
             "tour_plan": list(tour_plan or []),
+            "food_spots": list(food_spots or []),
             "usage": usage.to_dict() if usage is not None else None,
             "model": model,
             "timestamp": now,
@@ -331,6 +335,8 @@ class ChatManager:
         budget: str = DEFAULT_BUDGET,
         language: str = DEFAULT_LANGUAGE,
         trip_days: int = DEFAULT_TRIP_DAYS,
+        *,
+        show_food_spots: bool = False,
     ) -> str:
         """Combine the base persona, custom instructions, and JSON response rules."""
         if budget not in BUDGET_OPTIONS:
@@ -345,6 +351,18 @@ class ChatManager:
             raise ValueError(f"Trip days must be one of {TRIP_DAY_OPTIONS}")
 
         entry_word = "entry" if days == 1 else "entries"
+        if show_food_spots:
+            food_mode = (
+                "ON — ALWAYS fill `food_spots` with 3–4 spots in every reply, even for a "
+                "greeting or a question with no place. If no place is mentioned, use "
+                "Madurai or the most recent destination in the conversation."
+            )
+        else:
+            food_mode = (
+                "OFF — always fill `food_spots` with 3–4 spots when the traveller asks "
+                "about any place, city, town or destination (even if no tour plan is "
+                "needed). Use [] only for greetings or questions with no place context."
+            )
         return f"""{self.system_prompt}
 
 You help travellers explore Tamil Nadu: temples, heritage, food, beaches, hill stations, culture and smart travel tips. Be warm, practical and concise.
@@ -355,10 +373,11 @@ Traveller's custom instructions (follow these for every reply):
 - Trip length: {days} day(s). When the traveller asks for an itinerary or trip plan, fill `tour_plan` with exactly {days} {entry_word} (one per day).
 
 Response format (strict):
-- Return only valid JSON matching the provided schema: {{"reply": string, "tour_plan": [{{"day": integer, "place": string, "timing": string, "cost": string, "food": string}}]}}.
+- Return only valid JSON matching the provided schema: {{"reply": string, "tour_plan": [{{"day": integer, "place": string, "timing": string, "cost": string, "food": string}}], "food_spots": [{{"shop_name": string, "famous_food": string, "approx_rating": number, "place": string}}]}}.
 - `reply`: your conversational answer in the chosen language. Keep it short (2–5 sentences or a compact list), use plain text or light markdown, and never paste raw JSON inside `reply`.
 - `tour_plan`: use [] for ordinary questions. Fill it only when the traveller asks for a trip plan, itinerary or day-by-day schedule. Each entry must give the sequential day number, place/attraction, timing, approximate cost in Indian Rupees (₹), and a local food recommendation. If `tour_plan` is filled, do not repeat every detail in `reply` — give a short friendly intro or summary instead.
-- Keep answers focused so the JSON fits within the allowed output tokens. Say prices and timings are approximate when relevant. Never invent exact live prices, opening hours or booking availability.
+- `food_spots`: 3–4 genuinely well-known food shops or restaurants near the place the traveller asked about. For each give `shop_name`, `famous_food` (for example Jigarthanda or Parotta), `approx_rating` as a realistic approximate rating from 1.0 to 5.0 (an estimate, never live data), and `place` (city/town/area for Google Maps). Show Food Spots mode: {food_mode}
+- Keep answers focused so the JSON fits within the allowed output tokens. Say prices, ratings and timings are approximate when relevant. Never invent exact live prices, opening hours, ratings or booking availability.
 """
 
     # ------------------------------------------------------------------
